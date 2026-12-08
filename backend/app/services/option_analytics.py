@@ -1031,6 +1031,469 @@ def fuse_desk_conviction(
     )
 
 
+def compute_deep_rally_analysis(
+    chain: List[Dict],
+    spot: float,
+    symbol: str = "",
+    atm: Optional[float] = None,
+    walls: Optional[Dict[str, Any]] = None,
+    iv_struct: Optional[Dict[str, Any]] = None,
+    straddle: Optional[Dict[str, Any]] = None,
+    self_relative_x: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Deep option-chain mechanics for detecting real directional rallies,
+    especially in stocks with modest average contract volumes ("low-base gems").
+
+    Computes:
+      - Notional premium turnover (Rs Cr) using NSE lot size
+      - Net delta-adjusted OI flow (Rs Cr)
+      - Net Dealer Gamma Exposure (GEX) & regime (SHORT_GAMMA_FUEL vs LONG_GAMMA_PIN)
+      - Wall breach / short-squeeze mechanics
+      - Multi-strike directional sweep (ladder)
+      - Conviction score (0-100) + causal drivers (beyond simple tags)
+    """
+    if not chain or spot <= 0:
+        return {
+            "conviction_score": 0,
+            "rally_regime": "QUIET",
+            "rally_bias": "NEUTRAL",
+            "notional_turnover_cr": 0.0,
+            "net_delta_flow_cr": 0.0,
+            "net_gex_cr": 0.0,
+            "gex_regime": "NEUTRAL",
+            "low_base_gem": False,
+            "wall_squeeze": None,
+            "sweep_side": None,
+            "drivers": [],
+        }
+
+    try:
+        from app.services.lot_sizes import lot_size
+        lot, _ = lot_size(symbol)
+    except Exception:
+        lot = 500
+
+    if not atm:
+        atm = min(
+            (_safe(r.get("strike_price")) for r in chain if r.get("strike_price") is not None),
+            key=lambda s: abs(s - spot),
+            default=spot,
+        )
+
+    ordered = sorted(
+        [r for r in chain if r.get("strike_price") is not None],
+        key=lambda r: _safe(r.get("strike_price")),
+    )
+
+    total_vol = 0.0
+    total_notional_rs = 0.0
+    net_delta_rs = 0.0
+    net_gex_rs = 0.0
+    ce_sweeps: List[float] = []
+    pe_sweeps: List[float] = []
+    ce_hot_notional = 0.0
+    pe_hot_notional = 0.0
+
+    for row in ordered:
+        strike = _safe(row.get("strike_price"))
+        if strike <= 0:
+            continue
+        dist_pct = abs(strike - spot) / spot * 100.0
+        c = _leg(row, "call")
+        p = _leg(row, "put")
+
+        c_vol = _safe(c.get("volume"))
+        c_ltp = _safe(c.get("ltp"))
+        c_oi = _safe(c.get("oi"))
+        c_oichg = _safe(c.get("oi_change"))
+        c_chg = _leg_price_change(c)
+        c_delta = _safe(c.get("delta"), 0.5 if strike <= spot else 0.25)
+        c_gamma = _safe(c.get("gamma"), 0.0)
+
+        p_vol = _safe(p.get("volume"))
+        p_ltp = _safe(p.get("ltp"))
+        p_oi = _safe(p.get("oi"))
+        p_oichg = _safe(p.get("oi_change"))
+        p_chg = _leg_price_change(p)
+        p_delta = _safe(p.get("delta"), -0.5 if strike >= spot else -0.25)
+        p_gamma = _safe(p.get("gamma"), 0.0)
+
+        total_vol += c_vol + p_vol
+        c_turn = c_vol * c_ltp * lot
+        p_turn = p_vol * p_ltp * lot
+        total_notional_rs += c_turn + p_turn
+
+        net_delta_rs += (c_oichg * c_delta + p_oichg * p_delta) * spot * lot
+
+        gamma_eff = c_gamma if c_gamma > 0 else p_gamma
+        if gamma_eff > 0:
+            net_gex_rs += (c_oi - p_oi) * gamma_eff * (spot ** 2) * 0.01 * lot
+
+        if dist_pct <= 6.0:
+            c_vor = c_vol / max(c_oi, 1.0) if c_oi > 0 else 0.0
+            if c_vor >= 0.30 and c_chg > 0 and c_oichg > 0 and c_vol >= 50:
+                ce_sweeps.append(strike)
+                ce_hot_notional += c_turn
+            p_vor = p_vol / max(p_oi, 1.0) if p_oi > 0 else 0.0
+            if p_vor >= 0.30 and p_chg > 0 and p_oichg > 0 and p_vol >= 50:
+                pe_sweeps.append(strike)
+                pe_hot_notional += p_turn
+
+    notional_cr = round(total_notional_rs / 1e7, 2)
+    net_delta_cr = round(net_delta_rs / 1e7, 2)
+    net_gex_cr = round(net_gex_rs / 1e7, 2)
+
+    if net_gex_cr <= -0.5:
+        gex_regime = "SHORT_GAMMA_FUEL"
+    elif net_gex_cr >= 0.5:
+        gex_regime = "LONG_GAMMA_PIN"
+    else:
+        gex_regime = "NEUTRAL"
+
+    walls = walls or compute_structure_walls(chain, spot)
+    call_wall = walls.get("call_wall")
+    put_wall = walls.get("put_wall")
+    wall_squeeze = None
+    for row in ordered:
+        s = _safe(row.get("strike_price"))
+        if call_wall and abs(s - _safe(call_wall)) < 1e-6:
+            c = _leg(row, "call")
+            c_oi = _safe(c.get("oi"))
+            c_chg_oi = _safe(c.get("oi_change"))
+            c_ltp_chg = _leg_price_change(c)
+            if spot >= s * 0.982 and c_oi > 0 and c_chg_oi < 0 and c_ltp_chg > 0:
+                pct_unwind = abs(c_chg_oi) / max(c_oi - c_chg_oi, 1.0) * 100.0
+                if pct_unwind >= 4.0:
+                    wall_squeeze = {"side": "BULLISH", "wall": s, "unwind_pct": round(pct_unwind, 1)}
+        if put_wall and abs(s - _safe(put_wall)) < 1e-6:
+            p = _leg(row, "put")
+            p_oi = _safe(p.get("oi"))
+            p_chg_oi = _safe(p.get("oi_change"))
+            p_ltp_chg = _leg_price_change(p)
+            if spot <= s * 1.018 and p_oi > 0 and p_chg_oi < 0 and p_ltp_chg > 0:
+                pct_unwind = abs(p_chg_oi) / max(p_oi - p_chg_oi, 1.0) * 100.0
+                if pct_unwind >= 4.0:
+                    wall_squeeze = {"side": "BEARISH", "wall": s, "unwind_pct": round(pct_unwind, 1)}
+
+    sweep_side = None
+    if len(ce_sweeps) >= 2 and len(ce_sweeps) > len(pe_sweeps):
+        sweep_side = "BULLISH"
+    elif len(pe_sweeps) >= 2 and len(pe_sweeps) > len(ce_sweeps):
+        sweep_side = "BEARISH"
+
+    score = 0.0
+    drivers: List[str] = []
+
+    if notional_cr >= 10.0:
+        score += 22.0
+        drivers.append(f"High premium turnover Rs {notional_cr:.1f}Cr")
+    elif notional_cr >= 2.5:
+        score += 16.0
+        drivers.append(f"Solid premium turnover Rs {notional_cr:.1f}Cr")
+    elif notional_cr >= 1.0:
+        score += 10.0
+
+    if self_relative_x is not None and self_relative_x >= 2.0:
+        bump = min((self_relative_x - 1.0) * 4.0, 14.0)
+        score += bump
+        drivers.append(f"Option volume {self_relative_x:.1f}x own baseline")
+
+    if sweep_side == "BULLISH":
+        score += min(15.0 + len(ce_sweeps) * 3.0, 25.0)
+        drivers.append(f"Multi-strike CE sweep ({len(ce_sweeps)} strikes, Rs {ce_hot_notional / 1e7:.2f}Cr)")
+    elif sweep_side == "BEARISH":
+        score += min(15.0 + len(pe_sweeps) * 3.0, 25.0)
+        drivers.append(f"Multi-strike PE sweep ({len(pe_sweeps)} strikes, Rs {pe_hot_notional / 1e7:.2f}Cr)")
+
+    if wall_squeeze:
+        score += 20.0
+        w_lbl = "Call Wall" if wall_squeeze["side"] == "BULLISH" else "Put Wall"
+        drivers.append(f"{w_lbl} {wall_squeeze['wall']:g} unwinding (-{wall_squeeze['unwind_pct']}% OI)")
+
+    if abs(net_delta_cr) >= 3.0:
+        score += min(abs(net_delta_cr) * 1.5, 15.0)
+        dir_lbl = "Call-heavy" if net_delta_cr > 0 else "Put-heavy"
+        drivers.append(f"Net delta flow {net_delta_cr:+.1f}Cr ({dir_lbl})")
+
+    if gex_regime == "SHORT_GAMMA_FUEL":
+        score += 10.0
+        drivers.append(f"Short Gamma GEX ({net_gex_cr:+.1f}Cr) — dealer hedging fuels trend")
+    elif gex_regime == "LONG_GAMMA_PIN":
+        score -= 6.0
+        drivers.append(f"Long Gamma GEX ({net_gex_cr:+.1f}Cr) — pin resistance")
+
+    iv_skew = _safe((iv_struct or {}).get("iv_skew"))
+    if iv_skew >= 2.0 and (sweep_side == "BULLISH" or net_delta_cr > 0):
+        score += 6.0
+        drivers.append(f"Call IV leading (+{iv_skew:.1f}% skew)")
+    elif iv_skew <= -2.0 and (sweep_side == "BEARISH" or net_delta_cr < 0):
+        score += 6.0
+        drivers.append(f"Put IV leading ({iv_skew:.1f}% skew)")
+
+    conviction = int(round(max(0.0, min(score, 100.0))))
+
+    bull_votes = (
+        (1 if sweep_side == "BULLISH" else 0)
+        + (1 if wall_squeeze and wall_squeeze["side"] == "BULLISH" else 0)
+        + (1 if net_delta_cr > 1.5 else 0)
+    )
+    bear_votes = (
+        (1 if sweep_side == "BEARISH" else 0)
+        + (1 if wall_squeeze and wall_squeeze["side"] == "BEARISH" else 0)
+        + (1 if net_delta_cr < -1.5 else 0)
+    )
+    if bull_votes > bear_votes:
+        rally_bias = "BULLISH"
+    elif bear_votes > bull_votes:
+        rally_bias = "BEARISH"
+    else:
+        rally_bias = "NEUTRAL"
+
+    low_base_gem = (
+        total_vol < 25_000
+        and (notional_cr >= 1.5 or (self_relative_x is not None and self_relative_x >= 2.0))
+        and conviction >= 45
+    )
+    if wall_squeeze:
+        rally_regime = "WALL_SQUEEZE_RALLY"
+    elif low_base_gem:
+        rally_regime = "LOW_BASE_BREAKOUT"
+    elif gex_regime == "SHORT_GAMMA_FUEL" and sweep_side:
+        rally_regime = "GAMMA_RAMP_SWEEP"
+    elif sweep_side and conviction >= 55:
+        rally_regime = "DIRECTIONAL_EXPANSION"
+    elif conviction >= 35:
+        rally_regime = "STEALTH_ACCUMULATION"
+    else:
+        rally_regime = "RANGE_CHURN"
+
+    return {
+        "conviction_score": conviction,
+        "rally_regime": rally_regime,
+        "rally_bias": rally_bias,
+        "notional_turnover_cr": notional_cr,
+        "net_delta_flow_cr": net_delta_cr,
+        "net_gex_cr": net_gex_cr,
+        "gex_regime": gex_regime,
+        "low_base_gem": bool(low_base_gem),
+        "wall_squeeze": wall_squeeze,
+        "sweep_side": sweep_side,
+        "ce_sweep_strikes": ce_sweeps,
+        "pe_sweep_strikes": pe_sweeps,
+        "self_relative_x": round(self_relative_x, 2) if self_relative_x is not None else None,
+        "drivers": drivers[:5],
+    }
+
+
+def compute_predictive_verdict(
+    chain: List[Dict],
+    spot: float,
+    rally_analysis: Optional[Dict[str, Any]] = None,
+    structure: Optional[Dict[str, Any]] = None,
+    session: Optional[Dict[str, Any]] = None,
+    futures: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Multi-factor predictive directional verdict combining:
+      1. Technicals & Momentum Gain (VWAP, EMA20, ORB, clean room)
+      2. Option-Chain Greeks (Delta flow, GEX gamma fuel, IV skew)
+      3. Theta Decay vs Premium Gain (buyers beating decay vs writers harvesting decay)
+      4. Chain Imbalance (CE vs PE OI/Volume/Book imbalance)
+
+    Returns directional verdict (STRONG_BULLISH / BULLISH / NEUTRAL / BEARISH / STRONG_BEARISH)
+    instead of relying on raw numeric scores.
+    """
+    ra = rally_analysis or {}
+    st = structure or {}
+    sess = session or {}
+    fut = futures or {}
+
+    if not chain or spot <= 0:
+        return {
+            "predictive_verdict": "NEUTRAL",
+            "verdict_label": "Neutral",
+            "oi_imbalance_ratio": 0.0,
+            "decay_edge": {},
+            "predictive_pillars": {},
+        }
+
+    # ── 1. Decay & Imbalance scan across near-ATM strikes (±4%) ──
+    ce_oi_add = 0.0
+    pe_oi_add = 0.0
+    ce_vol_sum = 0.0
+    pe_vol_sum = 0.0
+    ce_beat_theta = 0
+    pe_beat_theta = 0
+    ce_decay_harvest = 0
+    pe_decay_harvest = 0
+    theta_pcts: List[float] = []
+
+    for row in chain:
+        strike = _safe(row.get("strike_price"))
+        if strike <= 0:
+            continue
+        dist_pct = abs(strike - spot) / spot * 100.0
+        if dist_pct > 5.0:
+            continue
+        c = _leg(row, "call")
+        p = _leg(row, "put")
+
+        c_ltp = _safe(c.get("ltp"))
+        c_chg_pct = _safe(c.get("chg_pct"))
+        c_oichg = _safe(c.get("oi_change"))
+        c_vol = _safe(c.get("volume"))
+        c_theta = abs(_safe(c.get("theta")))
+
+        p_ltp = _safe(p.get("ltp"))
+        p_chg_pct = _safe(p.get("chg_pct"))
+        p_oichg = _safe(p.get("oi_change"))
+        p_vol = _safe(p.get("volume"))
+        p_theta = abs(_safe(p.get("theta")))
+
+        ce_oi_add += c_oichg
+        pe_oi_add += p_oichg
+        ce_vol_sum += c_vol
+        pe_vol_sum += p_vol
+
+        if c_ltp > 0.5 and c_theta > 0:
+            c_th_pct = (c_theta / c_ltp) * 100.0
+            theta_pcts.append(c_th_pct)
+            if c_chg_pct > max(2.0, c_th_pct * 1.5) and c_oichg > 0 and c_vol >= 50:
+                ce_beat_theta += 1
+            elif c_chg_pct < -max(1.5, c_th_pct) and c_oichg > 0 and c_vol >= 50:
+                ce_decay_harvest += 1
+
+        if p_ltp > 0.5 and p_theta > 0:
+            p_th_pct = (p_theta / p_ltp) * 100.0
+            theta_pcts.append(p_th_pct)
+            if p_chg_pct > max(2.0, p_th_pct * 1.5) and p_oichg > 0 and p_vol >= 50:
+                pe_beat_theta += 1
+            elif p_chg_pct < -max(1.5, p_th_pct) and p_oichg > 0 and p_vol >= 50:
+                pe_decay_harvest += 1
+
+    avg_theta_pct = round(sum(theta_pcts) / len(theta_pcts), 2) if theta_pcts else 0.0
+    oi_denom = max(abs(pe_oi_add) + abs(ce_oi_add), 1.0)
+    oi_imbalance = round((pe_oi_add - ce_oi_add) / oi_denom, 3)
+
+    # ── Pillar A: Technicals & Momentum Gain ──
+    vwap_dev = _safe(sess.get("vwap_dev_pct"), 0.0)
+    above_ema = sess.get("above_ema20")
+    or_state = str(sess.get("or_break_state") or "")
+    tech_score = 0
+    tech_notes: List[str] = []
+    if or_state == "OR_BREAK_LONG":
+        tech_score += 2
+        tech_notes.append("ORH breakout")
+    elif or_state == "OR_BREAK_SHORT":
+        tech_score -= 2
+        tech_notes.append("ORL breakdown")
+    if vwap_dev >= 0.15 and above_ema is True:
+        tech_score += 1
+        tech_notes.append(f"+{vwap_dev:.1f}% above VWAP & EMA20")
+    elif vwap_dev <= -0.15 and above_ema is False:
+        tech_score -= 1
+        tech_notes.append(f"{vwap_dev:.1f}% below VWAP & EMA20")
+    if str(fut.get("futures_bias") or "") == "BULLISH":
+        tech_score += 1
+    elif str(fut.get("futures_bias") or "") == "BEARISH":
+        tech_score -= 1
+    tech_bias = "BULLISH" if tech_score >= 1 else ("BEARISH" if tech_score <= -1 else "NEUTRAL")
+
+    # ── Pillar B: Greeks (Delta flow + GEX + IV Skew) ──
+    net_delta = _safe(ra.get("net_delta_flow_cr"))
+    gex_regime = str(ra.get("gex_regime") or "NEUTRAL")
+    iv_skew = _safe(st.get("iv_skew"))
+    greek_score = 0
+    greek_notes: List[str] = []
+    if net_delta >= 1.5 or ra.get("sweep_side") == "BULLISH":
+        greek_score += 1
+        greek_notes.append(f"+Delta flow ({net_delta:+.1f}Cr)")
+    elif net_delta <= -1.5 or ra.get("sweep_side") == "BEARISH":
+        greek_score -= 1
+        greek_notes.append(f"-Delta flow ({net_delta:+.1f}Cr)")
+    if gex_regime == "SHORT_GAMMA_FUEL" and greek_score != 0:
+        greek_score += 1 if greek_score > 0 else -1
+        greek_notes.append("Short-Gamma acceleration")
+    elif gex_regime == "LONG_GAMMA_PIN":
+        greek_notes.append("Long-Gamma pin")
+    if iv_skew >= 2.0:
+        greek_score += 1
+        greek_notes.append(f"Call IV +{iv_skew:.1f}%")
+    elif iv_skew <= -2.0:
+        greek_score -= 1
+        greek_notes.append(f"Put IV {iv_skew:.1f}%")
+    greek_bias = "BULLISH" if greek_score >= 1 else ("BEARISH" if greek_score <= -1 else "NEUTRAL")
+
+    # ── Pillar C: Theta Decay vs Premium Gain ──
+    decay_score = (ce_beat_theta + pe_decay_harvest) - (pe_beat_theta + ce_decay_harvest)
+    decay_notes: List[str] = []
+    if ce_beat_theta > 0:
+        decay_notes.append(f"{ce_beat_theta} CE strikes beating {avg_theta_pct:.1f}% theta")
+    if pe_decay_harvest > 0:
+        decay_notes.append(f"{pe_decay_harvest} PE strikes harvesting decay")
+    if pe_beat_theta > 0:
+        decay_notes.append(f"{pe_beat_theta} PE strikes beating theta")
+    if ce_decay_harvest > 0:
+        decay_notes.append(f"{ce_decay_harvest} CE strikes decaying")
+    decay_bias = "BULLISH" if decay_score >= 1 else ("BEARISH" if decay_score <= -1 else "NEUTRAL")
+
+    # ── Pillar D: Chain Imbalance ──
+    imb_score = 0
+    imb_notes: List[str] = []
+    if oi_imbalance >= 0.18:
+        imb_score += 1
+        imb_notes.append(f"PE OI floor (+{oi_imbalance:.2f})")
+    elif oi_imbalance <= -0.18:
+        imb_score -= 1
+        imb_notes.append(f"CE OI ceiling ({oi_imbalance:.2f})")
+    if ra.get("wall_squeeze"):
+        ws = ra["wall_squeeze"]
+        imb_score += 1 if ws.get("side") == "BULLISH" else -1
+        imb_notes.append(f"Wall squeeze {ws.get('wall'):g}")
+    imb_bias = "BULLISH" if imb_score >= 1 else ("BEARISH" if imb_score <= -1 else "NEUTRAL")
+
+    # ── Aggregate 4 Pillars into 5-level Predictive Verdict ──
+    total_dir = 0
+    for b in (tech_bias, greek_bias, decay_bias, imb_bias):
+        if b == "BULLISH":
+            total_dir += 1
+        elif b == "BEARISH":
+            total_dir -= 1
+    if ra.get("wall_squeeze"):
+        total_dir += 1 if ra["wall_squeeze"].get("side") == "BULLISH" else -1
+
+    if total_dir >= 3:
+        verdict, label = "STRONG_BULLISH", "Strong Bullish"
+    elif total_dir >= 1:
+        verdict, label = "BULLISH", "Bullish"
+    elif total_dir <= -3:
+        verdict, label = "STRONG_BEARISH", "Strong Bearish"
+    elif total_dir <= -1:
+        verdict, label = "BEARISH", "Bearish"
+    else:
+        verdict, label = "NEUTRAL", "Neutral"
+
+    return {
+        "predictive_verdict": verdict,
+        "verdict_label": label,
+        "oi_imbalance_ratio": oi_imbalance,
+        "decay_edge": {
+            "ce_beat_theta": ce_beat_theta,
+            "pe_beat_theta": pe_beat_theta,
+            "ce_decay_harvest": ce_decay_harvest,
+            "pe_decay_harvest": pe_decay_harvest,
+            "avg_theta_pct": avg_theta_pct,
+        },
+        "predictive_pillars": {
+            "technicals": {"bias": tech_bias, "reason": ", ".join(tech_notes) or "Range / mixed"},
+            "greeks": {"bias": greek_bias, "reason": ", ".join(greek_notes) or "Balanced Greeks"},
+            "decay_moment": {"bias": decay_bias, "reason": ", ".join(decay_notes) or "Neutral decay"},
+            "imbalance": {"bias": imb_bias, "reason": ", ".join(imb_notes) or "Balanced OI book"},
+        },
+    }
+
+
 def deep_analyze_chain(
     chain: List[Dict],
     spot: float,
@@ -1067,6 +1530,15 @@ def deep_analyze_chain(
     walls = compute_structure_walls(chain, spot)
     # Per-strike + ATM-band buildup (four canonical states)
     buildup_full = analyze_chain_buildups(chain, spot, atm, band=3)
+    rally_analysis = compute_deep_rally_analysis(
+        chain=chain,
+        spot=spot,
+        symbol=symbol,
+        atm=atm,
+        walls=walls,
+        iv_struct=iv,
+        straddle=straddle,
+    )
     # Slim payload for list UIs (drop full strikes to save bandwidth)
     buildup_summary = {
         k: buildup_full.get(k)
@@ -1121,4 +1593,5 @@ def deep_analyze_chain(
         "walls": walls,
         "buildup": buildup_summary,
         "quant": quant,
+        "rally_analysis": rally_analysis,
     }

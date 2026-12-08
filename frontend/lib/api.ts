@@ -230,8 +230,8 @@ export const api = {
      * Option Chain methods
      */
     options: {
-        getChain: (symbol: string, strikeCount = 10) =>
-            api.fetch(`/options/chain/${symbol}?strike_count=${strikeCount}`),
+        getChain: (symbol: string, strikeCount = 14, forceRefresh = false) =>
+            api.fetch(`/options/chain/${symbol}?strike_count=${strikeCount}&force_refresh=${forceRefresh}`),
         analyze: (symbol: string) => api.fetch(`/options/analysis/${symbol}`),
         getAdjustments: (symbol: string) => api.fetch(`/options/adjustments/${symbol}`),
         getNiftyQuant: (forceRefresh = false) =>

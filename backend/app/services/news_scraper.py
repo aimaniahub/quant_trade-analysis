@@ -171,9 +171,9 @@ def _append_jsonl(rows: List[Dict[str, Any]]) -> None:
         logger.debug("news jsonl skip: %s", exc)
 
 
-def _live_fetch(limit: int = 40) -> List[Dict[str, Any]]:
+def _live_fetch(limit: int = 40, lookback_days: int = 2) -> List[Dict[str, Any]]:
     now = datetime.now(timezone.utc)
-    start = now - timedelta(days=2)
+    start = now - timedelta(days=lookback_days)
     out: List[Dict[str, Any]] = []
     seen = set()
     with httpx.Client(timeout=20.0, headers=_headers()) as client:
@@ -203,6 +203,29 @@ def _live_fetch(limit: int = 40) -> List[Dict[str, Any]]:
             if not data.get("hasMore") and page >= int((data.get("pagination") or {}).get("totalPages") or 1):
                 break
     return out[:limit]
+
+
+def _jsonl_fallback(limit: int = 40) -> List[Dict[str, Any]]:
+    """Fallback to cached news_articles.jsonl if live Whalesbook returns empty or is unreachable."""
+    if not DATA_PATH.exists():
+        return []
+    items: List[Dict[str, Any]] = []
+    try:
+        lines = DATA_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("title"):
+                    items.append(obj)
+                    if len(items) >= limit:
+                        break
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return items
 
 
 def _readme_fallback() -> List[Dict[str, Any]]:
@@ -254,14 +277,20 @@ def scrape_market_news(force: bool = False, limit: int = 40) -> Tuple[List[Dict[
     now = time.time()
     if not force and _cache[1] and now - _cache[0] < CACHE_TTL:
         return list(_cache[1]), "cache"
-    try:
-        rows = _live_fetch(limit=limit)
-        if rows:
-            _cache = (now, rows)
-            _append_jsonl(rows)
-            return rows, "live"
-    except Exception as exc:
-        logger.warning("whalesbook live scrape failed: %s", exc)
+    for days in (2, 14, 90):
+        try:
+            rows = _live_fetch(limit=limit, lookback_days=days)
+            if rows:
+                _cache = (now, rows)
+                _append_jsonl(rows)
+                return rows, "live"
+        except Exception as exc:
+            logger.warning("whalesbook live scrape (days=%s) failed: %s", days, exc)
+            break
+    cached_jsonl = _jsonl_fallback(limit=limit)
+    if cached_jsonl:
+        _cache = (now, cached_jsonl)
+        return cached_jsonl, "jsonl_cache"
     fallback = _readme_fallback()
     if fallback:
         _cache = (now, fallback)

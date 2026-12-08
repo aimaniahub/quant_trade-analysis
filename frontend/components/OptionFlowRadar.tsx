@@ -12,6 +12,7 @@ type Bias = 'BULLISH' | 'BEARISH' | 'CONFLICTED' | 'NEUTRAL' | string;
 type ScreenKey =
     | 'or_break'
     | 'early_mover'
+    | 'low_base'
     | 'squeeze_active'
     | 'call_buying'
     | 'put_writing'
@@ -85,6 +86,19 @@ interface ScreenFlags {
     resistance_strike?: number;
 }
 
+interface RallyAnalysis {
+    conviction_score?: number;
+    rally_regime?: string;
+    rally_bias?: string;
+    notional_turnover_cr?: number;
+    net_delta_flow_cr?: number;
+    net_gex_cr?: number;
+    gex_regime?: string;
+    low_base_gem?: boolean;
+    self_relative_x?: number | null;
+    drivers?: string[];
+}
+
 interface BoardRow {
     symbol: string;
     name?: string;
@@ -124,6 +138,13 @@ interface BoardRow {
     flags?: ScreenFlags;
     hot?: boolean;
     unique_score?: number;
+    rally_analysis?: RallyAnalysis | null;
+    low_base_gem?: boolean;
+    predictive_verdict?: string;
+    verdict_label?: string;
+    predictive_pillars?: Record<string, { bias?: string; reason?: string }>;
+    oi_imbalance_ratio?: number;
+    decay_edge?: Record<string, any>;
     session?: {
         orh?: number;
         orl?: number;
@@ -203,6 +224,14 @@ interface SymbolDetail {
         setup_score?: number;
         flags?: ScreenFlags;
         volume?: Record<string, any>;
+        rally_analysis?: RallyAnalysis | null;
+        predictive?: {
+            predictive_verdict?: string;
+            verdict_label?: string;
+            predictive_pillars?: Record<string, { bias?: string; reason?: string }>;
+            oi_imbalance_ratio?: number;
+            decay_edge?: Record<string, any>;
+        };
     };
     chain?: ChainRow[];
     spot_price?: number;
@@ -216,6 +245,7 @@ interface SymbolDetail {
 const SCREEN_FILTERS: { id: ScreenKey; label: string; tip: string }[] = [
     { id: 'or_break', label: 'OR Break', tip: '15m close through first candle + OI add + premium up + no wall within 0.45 ATR' },
     { id: 'early_mover', label: 'Footstep', tip: 'Early institutional footstep: VOR + OI velocity near ATM' },
+    { id: 'low_base', label: 'Low-Base Gem', tip: 'Modest average-volume F&O stock with high notional turnover / self-relative surge & rally mechanics' },
     { id: 'squeeze_active', label: 'Squeeze', tip: 'Futures covering + fresh call buying — not a fade' },
     { id: 'call_buying', label: 'Call buy', tip: 'Fresh CE buying, premium expanding, not exhaustion' },
     { id: 'put_writing', label: 'Put write', tip: 'PE OI up + premium down at a live put wall' },
@@ -238,6 +268,17 @@ function scoreTone(score?: number) {
     if (s >= 70) return 'text-emerald-300';
     if (s >= 50) return 'text-amber-300';
     return 'text-zinc-300';
+}
+
+function resolveVerdict(row?: { predictive_verdict?: string; verdict_label?: string; chain_bias?: string; setup_score?: number }) {
+    const v = (row?.predictive_verdict || '').toUpperCase();
+    if (v === 'STRONG_BULLISH') return { short: 'STR BULL', label: 'Strong Bullish', cls: 'bg-emerald-500/25 text-emerald-300 border-emerald-400/50' };
+    if (v === 'BULLISH') return { short: 'BULLISH', label: 'Bullish', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
+    if (v === 'STRONG_BEARISH') return { short: 'STR BEAR', label: 'Strong Bearish', cls: 'bg-rose-500/25 text-rose-300 border-rose-400/50' };
+    if (v === 'BEARISH') return { short: 'BEARISH', label: 'Bearish', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' };
+    if (row?.chain_bias === 'BULLISH') return { short: 'BULLISH', label: 'Bullish', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
+    if (row?.chain_bias === 'BEARISH') return { short: 'BEARISH', label: 'Bearish', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' };
+    return { short: 'NEUTRAL', label: 'Neutral', cls: 'bg-zinc-800 text-zinc-400 border-zinc-700' };
 }
 
 function freshnessBadge(ts?: string, dataMode?: string) {
@@ -360,15 +401,16 @@ function flagsOf(row: BoardRow): ScreenFlags {
     };
 }
 
-function flagValue(f: ScreenFlags, key: ScreenKey): boolean {
+function flagValue(f: ScreenFlags, key: ScreenKey, row?: BoardRow): boolean {
     if (key === 'or_break') return Boolean(f.or_break_long || f.or_break_short);
+    if (key === 'low_base') return Boolean(row?.low_base_gem || row?.rally_analysis?.low_base_gem);
     return f[key] === true;
 }
 
 function matchesFilters(row: BoardRow, keys: ScreenKey[]): boolean {
     if (!keys.length) return false;
     const f = flagsOf(row);
-    return keys.every((k) => flagValue(f, k));
+    return keys.every((k) => flagValue(f, k, row));
 }
 
 function orLine(row: BoardRow): string {
@@ -1054,7 +1096,7 @@ export default function OptionFlowRadar() {
         const partialMatches = screenPool
             .map((row) => {
                 const f = flagsOf(row);
-                const matchCount = scanTypes.filter((k) => flagValue(f, k)).length;
+                const matchCount = scanTypes.filter((k) => flagValue(f, k, row)).length;
                 return { row, matchCount };
             })
             .filter((item) => item.matchCount > 0)
@@ -1657,13 +1699,18 @@ export default function OptionFlowRadar() {
                                     <button
                                         key={row.symbol}
                                         onClick={() => handleSelectStock(row.symbol)}
-                                        className={`w-full grid grid-cols-[40px_1fr_72px_56px] items-center px-3 py-2 text-left border-b border-[#c4b5fd]/40 transition-colors ${
+                                        className={`w-full grid grid-cols-[64px_1fr_72px_56px] items-center px-3 py-2 text-left border-b border-[#c4b5fd]/40 transition-colors ${
                                             selected === row.symbol ? 'bg-violet-500/20' : 'hover:bg-white/[0.03]'
                                         }`}
                                     >
-                                        <span className={`font-mono text-[12px] font-bold ${scoreTone(row.setup_score)}`}>
-                                            {row.setup_score ?? '—'}
-                                        </span>
+                                        {(() => {
+                                            const vb = resolveVerdict(row);
+                                            return (
+                                                <span className={`px-1 py-0.5 rounded border text-[9px] font-black text-center font-mono ${vb.cls}`} title={vb.label}>
+                                                    {vb.short}
+                                                </span>
+                                            );
+                                        })()}
                                         {(() => {
                                             const vorVal = row.vor ?? row.flags?.vor ?? row.top_anomaly?.vor;
                                             return (
@@ -1773,6 +1820,63 @@ export default function OptionFlowRadar() {
                                     Vol {fmtVol(volume.total_volume || selFlags.opt_volume)}
                                 </span>
                             </div>
+                            {(report?.predictive || report?.rally_analysis) ? (
+                                <div className="mt-1 p-2 rounded border border-violet-800/40 bg-violet-950/20 text-[11px] space-y-1">
+                                    <div className="flex flex-wrap items-center gap-2 font-mono">
+                                        {(() => {
+                                            const vb = resolveVerdict({
+                                                predictive_verdict: report?.predictive?.predictive_verdict,
+                                                verdict_label: report?.predictive?.verdict_label,
+                                                chain_bias: report?.chain_bias,
+                                            });
+                                            return (
+                                                <span className={`px-1.5 py-0.5 rounded border font-black ${vb.cls}`}>
+                                                    {vb.label.toUpperCase()}
+                                                </span>
+                                            );
+                                        })()}
+                                        {report?.rally_analysis?.rally_regime && (
+                                            <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 font-bold">
+                                                {report.rally_analysis.rally_regime}
+                                            </span>
+                                        )}
+                                        {report?.rally_analysis?.notional_turnover_cr != null && (
+                                            <span className="text-zinc-400">
+                                                Turnover <strong className="text-zinc-200">₹{fmt(report.rally_analysis.notional_turnover_cr, 1)}Cr</strong>
+                                            </span>
+                                        )}
+                                        {report?.rally_analysis?.gex_regime && (
+                                            <span className="text-zinc-400">
+                                                GEX <strong className={report.rally_analysis.gex_regime === 'SHORT_GAMMA_FUEL' ? 'text-amber-300' : 'text-zinc-300'}>{report.rally_analysis.gex_regime}</strong>
+                                            </span>
+                                        )}
+                                    </div>
+                                    {report?.predictive?.predictive_pillars && (
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-0.5 text-[10px]">
+                                            {(['technicals', 'greeks', 'decay_moment', 'imbalance'] as const).map((pk) => {
+                                                const p = report.predictive?.predictive_pillars?.[pk];
+                                                if (!p) return null;
+                                                const pCls = p.bias === 'BULLISH' ? 'text-emerald-300' : p.bias === 'BEARISH' ? 'text-rose-300' : 'text-zinc-400';
+                                                const pLabel = pk === 'decay_moment' ? 'Decay' : pk.charAt(0).toUpperCase() + pk.slice(1);
+                                                return (
+                                                    <div key={pk} className="bg-black/30 rounded px-1.5 py-1 border border-zinc-800/70" title={p.reason}>
+                                                        <div className="flex items-center justify-between font-mono">
+                                                            <span className="text-zinc-500">{pLabel}</span>
+                                                            <span className={`font-bold ${pCls}`}>{p.bias}</span>
+                                                        </div>
+                                                        <div className="text-[9px] text-zinc-400 truncate">{p.reason}</div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                    {Array.isArray(report?.rally_analysis?.drivers) && report.rally_analysis.drivers.length > 0 && (
+                                        <div className="text-[10px] text-zinc-300 leading-snug">
+                                            {report.rally_analysis.drivers.join(' · ')}
+                                        </div>
+                                    )}
+                                </div>
+                            ) : null}
                             {report?.trade ? (
                                 <div className="text-[12px] font-mono text-emerald-300">
                                     {report.trade.action} {fmt(report.trade.strike, 0)} · stop {fmt(report.trade.stop)} · tgt {fmt(report.trade.target)}
@@ -2098,13 +2202,18 @@ function SetupTable({
                         <button
                             key={row.symbol}
                             onClick={() => onSelect(row.symbol)}
-                            className={`w-full grid grid-cols-[40px_1fr_72px_56px] items-center px-3 py-1.5 text-left border-b border-[#c4b5fd]/45 ${
+                            className={`w-full grid grid-cols-[64px_1fr_72px_56px] items-center px-3 py-1.5 text-left border-b border-[#c4b5fd]/45 ${
                                 selected === row.symbol ? 'bg-violet-500/15' : 'hover:bg-white/[0.03]'
                             }`}
                         >
-                            <span className={`font-mono text-[12px] font-bold ${scoreTone(row.setup_score)}`}>
-                                {row.setup_score ?? '—'}
-                            </span>
+                            {(() => {
+                                const vb = resolveVerdict(row);
+                                return (
+                                    <span className={`px-1 py-0.5 rounded border text-[9px] font-black text-center font-mono ${vb.cls}`} title={vb.label}>
+                                        {vb.short}
+                                    </span>
+                                );
+                            })()}
                             {(() => {
                                 const topTags = getTopTwoTags(row, hotSet);
                                 const vorVal = row.vor ?? row.flags?.vor ?? row.top_anomaly?.vor;

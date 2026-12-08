@@ -35,14 +35,11 @@ class MarketGateway:
 
     def circuit_state(self) -> str:
         lim = self._limiter()
-        rpm = lim.requests_last_minute()
-        try:
-            from app.core.config import get_settings
-            cap = int(get_settings().fyers_rpm_limit or 200)
-        except Exception:
-            cap = 200
-        operational = min(180, cap)
-        if lim.in_cooldown:
+        st = lim.stats()
+        rpm = st.get("requests_last_minute", 0)
+        cap = int(st.get("limit") or 45)
+        operational = max(10, int(cap * 0.9))
+        if lim.in_cooldown or st.get("daily_remaining", 1) <= 0:
             self._last_state = STATE_COOLDOWN
             return self._last_state
         if rpm >= operational:
@@ -61,17 +58,17 @@ class MarketGateway:
         lim = self._limiter()
         st = lim.stats()
         state = self.circuit_state()
-        try:
-            from app.core.config import get_settings
-            cap = int(get_settings().fyers_rpm_limit or 200)
-        except Exception:
-            cap = 200
+        cap = int(st.get("limit") or 45)
         return {
             "state": state,
             "rpm_used": st.get("requests_last_minute", 0),
             "rpm": st.get("requests_last_minute", 0),
             "rpm_limit": cap,
             "limit": cap,
+            "rps_limit": st.get("rps_limit", 4),
+            "daily_used": st.get("daily_used", 0),
+            "daily_limit": st.get("daily_limit", 4800),
+            "daily_remaining": st.get("daily_remaining", 4800),
             "429_count": st.get("429_count", 0),
             "cooldown": bool(st.get("cooldown") or lim.in_cooldown),
             "cooldown_remaining": round(lim.cooldown_remaining, 1),

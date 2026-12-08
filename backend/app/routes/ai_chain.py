@@ -10,9 +10,6 @@ router = APIRouter()
 
 @router.post("/radar/ai-chain")
 async def start_ai_chain():
-    settings = get_settings()
-    if not (settings.openrouter_api_key or "").strip():
-        raise HTTPException(status_code=400, detail="OPENROUTER_API_KEY is not set")
     return start_job()
 
 

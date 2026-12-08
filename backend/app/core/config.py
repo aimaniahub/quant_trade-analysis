@@ -140,10 +140,16 @@ class Settings(BaseSettings):
     # Readers (UI / HTTP) must not escape to Fyers. Harvest thread is the writer.
     # FYERS_READER_ESCAPE=true is a debug hatch only.
     fyers_reader_escape: bool = False
-    fyers_rpm_limit: int = 200
-    # Phase 2 harvest pacing (concurrency hides RTT; do not raise RPS)
-    harvest_chain_workers: int = 4
-    harvest_chain_rps: float = 3.0
+    # Fyers Data API plan limits:
+    #   Standard (free): 5 req/s, 50 req/min, 5,000 req/day
+    #   Prime:           10 req/s, 500 req/min, 5,000,000 req/day
+    fyers_plan: str = "standard"
+    fyers_rps_limit: int = 4
+    fyers_rpm_limit: int = 45
+    fyers_daily_limit: int = 4800
+    # Phase 2 harvest pacing (concurrency hides RTT; do not raise RPS above plan limit)
+    harvest_chain_workers: int = 2
+    harvest_chain_rps: float = 0.72
     harvest_symbol_timeout_secs: float = 8.0
     harvest_retry_backoff_secs: float = 1.5
     

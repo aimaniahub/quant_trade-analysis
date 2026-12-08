@@ -30,6 +30,8 @@ from app.services.option_analytics import (
     compute_max_pain,
     compute_professional_pcr,
     compute_structure_walls,
+    compute_deep_rally_analysis,
+    compute_predictive_verdict,
 )
 from app.services.radar_signal_engine import (
     classify_signal,
@@ -1194,7 +1196,15 @@ def strike_anomalies(
                 and abs(added) >= oi_floor * 0.3
                 and ((side == "CE" and ltp_chg > 0) or (side == "PE" and ltp_chg > 0))
             )
-            if not size_hit and not high_vol and not vor_hit and not footstep_early:
+            low_base_surge = (
+                peer_x is not None
+                and peer_x >= 4.0
+                and vor >= 0.35
+                and abs(oi_pct) >= 10.0
+                and vol >= 150
+                and atm_dist <= 5.0
+            )
+            if not size_hit and not high_vol and not vor_hit and not footstep_early and not low_base_surge:
                 continue
 
             sig = classify_signal(oi_pct, ltp_chg, 0.0, opt_type=side)
@@ -1214,6 +1224,8 @@ def strike_anomalies(
                 types.append("FOOTSTEP_EARLY")
             if vor_hit:
                 types.append("VOR_SHOCK")
+            if low_base_surge:
+                types.append("LOW_BASE_SURGE")
             if size_hit:
                 types.append("SIZE")
             if high_vol and "HIGH_STRIKE_VOL" not in types:
@@ -1596,6 +1608,9 @@ def decide_grade(
             "WALL_SUPPORT",
             "WALL_RESISTANCE",
             "HIGH_STRIKE_VOL",
+            "LOW_BASE_SURGE",
+            "WALL_SQUEEZE_RALLY",
+            "GAMMA_RAMP_SWEEP",
         )
         and not a.get("exhaustion")
     ]
@@ -1941,12 +1956,28 @@ def analyze_chain(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         return _quiet("Chain print unusable (rows < 6 or no spot)")
 
     total_vol = 0.0
+    total_notional_rs = 0.0
+    try:
+        from app.services.lot_sizes import lot_size
+        _lot, _ = lot_size(symbol)
+    except Exception:
+        _lot = 500
     for row in chain:
-        total_vol += _f((row.get("call") or {}).get("volume"))
-        total_vol += _f((row.get("put") or {}).get("volume"))
-    if total_vol < combined_volume_floor(bucket):
+        c = row.get("call") or {}
+        p = row.get("put") or {}
+        cv, pv = _f(c.get("volume")), _f(p.get("volume"))
+        total_vol += cv + pv
+        total_notional_rs += cv * _f(c.get("ltp")) * _lot + pv * _f(p.get("ltp")) * _lot
+
+    notional_cr = total_notional_rs / 1e7
+    prev_digest = snapshot.get("prev_digest") or {}
+    vol_regime = chain_volume_regime(chain, prev_digest, now if isinstance(now, datetime) else None)
+    self_rel_x = _f(vol_regime.get("vs_avg")) or _f(vol_regime.get("vs_prev"))
+
+    qualifies_low_base = total_vol >= 350 and (notional_cr >= 1.5 or self_rel_x >= 2.0)
+    if total_vol < combined_volume_floor(bucket) and not qualifies_low_base:
         return _quiet(
-            f"Illiquid print ({total_vol:.0f} combined volume, floor {combined_volume_floor(bucket):.0f})"
+            f"Illiquid print ({total_vol:.0f} vol, Rs {notional_cr:.2f}Cr, floor {combined_volume_floor(bucket):.0f})"
         )
 
     atm = snapshot.get("atm") or nearest_atm(chain, spot)
@@ -1962,11 +1993,40 @@ def analyze_chain(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     structure = structure_layer(chain, spot, atm, dte)
     futures = futures_layer(snapshot.get("futures"), spot)
     htf = _htf_gate(snapshot.get("htf"))
-    prev_digest = snapshot.get("prev_digest") or {}
-    vol_regime = chain_volume_regime(chain, prev_digest, now if isinstance(now, datetime) else None)
+    rally_analysis = compute_deep_rally_analysis(
+        chain=chain,
+        spot=spot,
+        symbol=symbol,
+        atm=atm,
+        walls={
+            "call_wall": structure.get("call_wall"),
+            "put_wall": structure.get("put_wall"),
+        },
+        iv_struct={"iv_skew": structure.get("iv_skew")},
+        self_relative_x=self_rel_x if self_rel_x > 0 else None,
+    )
     anomalies = strike_anomalies(chain, spot, atm, bucket, prev_digest)
     anomalies.extend(wall_activity(chain, spot, structure, bucket, prev_digest))
     anomalies.extend(wall_and_straddle_flags(structure, prev_digest))
+    if rally_analysis.get("wall_squeeze"):
+        ws = rally_analysis["wall_squeeze"]
+        anomalies.append({
+            "type": "WALL_SQUEEZE_RALLY",
+            "side": "CE" if ws["side"] == "BULLISH" else "PE",
+            "strike": ws["wall"],
+            "label": f"Wall Squeeze ({ws['wall']:g} -{ws['unwind_pct']}% OI)",
+            "direction": ws["side"],
+            "exhaustion": False,
+        })
+    if rally_analysis.get("low_base_gem") and rally_analysis.get("rally_bias") in (BIAS_BULL, BIAS_BEAR):
+        anomalies.append({
+            "type": "LOW_BASE_SURGE",
+            "side": "CE" if rally_analysis["rally_bias"] == BIAS_BULL else "PE",
+            "strike": atm,
+            "label": f"Low-Base Rally (Rs {rally_analysis['notional_turnover_cr']:.1f}Cr)",
+            "direction": rally_analysis["rally_bias"],
+            "exhaustion": False,
+        })
     or_anoms, or_session = opening_range_signal(
         spot=spot,
         candles=snapshot.get("candles_15") or [],
@@ -2103,6 +2163,19 @@ def analyze_chain(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             "buildup": structure["buildup"],
         },
         "volume": vol_regime,
+        "rally_analysis": rally_analysis,
+        "predictive": compute_predictive_verdict(
+            chain=chain,
+            spot=spot,
+            rally_analysis=rally_analysis,
+            structure=structure,
+            session={
+                "vwap_dev_pct": metrics.get("vwap_dev_pct"),
+                "above_ema20": metrics.get("above_ema20"),
+                "or_break_state": or_session.get("or_break_state"),
+            },
+            futures=futures,
+        ),
         "futures": futures,
         "htf": htf,
         "session": {
@@ -2678,5 +2751,12 @@ def summarize_report(report: Dict[str, Any]) -> Dict[str, Any]:
         or (report.get("volume") or {}).get("hottest_vol_x"),
         "vor": top_vor,
         "chain_volume": (report.get("volume") or {}).get("total_volume"),
+        "rally_analysis": report.get("rally_analysis"),
+        "low_base_gem": bool((report.get("rally_analysis") or {}).get("low_base_gem")),
+        "predictive_verdict": (report.get("predictive") or {}).get("predictive_verdict") or "NEUTRAL",
+        "verdict_label": (report.get("predictive") or {}).get("verdict_label") or "Neutral",
+        "predictive_pillars": (report.get("predictive") or {}).get("predictive_pillars") or {},
+        "oi_imbalance_ratio": (report.get("predictive") or {}).get("oi_imbalance_ratio") or 0.0,
+        "decay_edge": (report.get("predictive") or {}).get("decay_edge") or {},
         "engine": "v6-anomaly",
     }

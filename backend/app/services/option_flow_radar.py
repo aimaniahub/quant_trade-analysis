@@ -64,9 +64,9 @@ ALL_FNO_STOCKS = filter_valid_symbols(list(FNO_STOCKS))
 INDICES_WATCHLIST = filter_valid_symbols(list(FNO_INDICES))
 ALL_FNO_WATCHLIST = filter_valid_symbols(get_fno_universe(include_indices=True))
 
-# Phase 2 harvest — concurrency hides RTT; limiter owns quota
-CHAIN_WORKERS = 3          # 3 workers at 1.25s cadence ≈ 3 chains/1.25s ≈ 2.4 sym/s → ~78s for 187
-HARVEST_RPS = 0.8
+# Phase 2 harvest — concurrency hides RTT; limiter owns quota (Fyers Standard: 5 RPS / 50 RPM)
+CHAIN_WORKERS = 2
+HARVEST_RPS = 0.72
 SYMBOL_TIMEOUT_SEC = 8.0
 RETRY_BACKOFF_SEC = 1.5
 MAX_CHAIN_RETRIES = 0

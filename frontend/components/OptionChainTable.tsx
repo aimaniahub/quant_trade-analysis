@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { api } from "../lib/api";
 import { useApiQuery } from "../lib/hooks/useApiQuery";
 
@@ -11,15 +12,34 @@ interface OptionChainProps {
 
 export default function OptionChainTable({ symbol = 'NSE:NIFTY50-INDEX' }: OptionChainProps) {
     const isNifty = symbol.includes('NIFTY50') || symbol === 'NIFTY';
+    const [refreshing, setRefreshing] = useState(false);
+    const [liveOverride, setLiveOverride] = useState<any>(null);
 
-    const { data: chain, isLoading, error, refetch } = useApiQuery<any>(
+    const { data: queriedChain, isLoading, error, refetch } = useApiQuery<any>(
         ["options", "chain", symbol],
-        () => api.options.getChain(symbol),
+        () => api.options.getChain(symbol, 14, false),
         {
             refetchInterval: 45000,
             enabled: Boolean(symbol) && !isNifty,
         },
     );
+
+    const chain = liveOverride && liveOverride.symbol === symbol ? liveOverride : queriedChain;
+
+    const handleForceRefresh = async () => {
+        if (!symbol || refreshing) return;
+        setRefreshing(true);
+        try {
+            const fresh = await api.options.getChain(symbol, 14, true);
+            if (fresh?.success) {
+                setLiveOverride(fresh);
+            } else {
+                await refetch();
+            }
+        } finally {
+            setRefreshing(false);
+        }
+    };
 
     if (isNifty) {
         return <NiftyQuantTerminal autoRefresh={true} refreshInterval={15000} />;
@@ -58,8 +78,25 @@ export default function OptionChainTable({ symbol = 'NSE:NIFTY50-INDEX' }: Optio
                         Near Expiry
                     </span>
                 </h3>
-                <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Spot: <span className="font-mono font-bold text-zinc-900 dark:text-white">{chain?.spot_price?.toFixed(2)}</span>
+                <div className="flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                    {chain?.pcr != null && (
+                        <span>PCR: <span className="font-mono font-bold text-zinc-900 dark:text-white">{Number(chain.pcr).toFixed(2)}</span></span>
+                    )}
+                    <span>
+                        Spot: <span className="font-mono font-bold text-zinc-900 dark:text-white">{chain?.spot_price?.toFixed(2)}</span>
+                    </span>
+                    {chain?.freshness && (
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${chain.freshness === 'fresh' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+                            {chain.freshness}
+                        </span>
+                    )}
+                    <button
+                        onClick={handleForceRefresh}
+                        disabled={refreshing}
+                        className="px-2 py-1 rounded bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 text-zinc-800 dark:text-zinc-100 text-[11px] font-medium disabled:opacity-50"
+                    >
+                        {refreshing ? 'Refreshing...' : 'Refresh'}
+                    </button>
                 </div>
             </div>
 
@@ -92,8 +129,9 @@ export default function OptionChainTable({ symbol = 'NSE:NIFTY50-INDEX' }: Optio
                     <tbody>
                         {rows.map((row: any, idx: number) => {
                             const strike = row.strike_price;
-                            const atmDist = Math.abs(strike - (chain?.spot_price || 0));
-                            const isATM = atmDist < 25; // Approximate for NIFTY
+                            const isATM = chain?.atm_strike != null
+                                ? Math.abs(strike - Number(chain.atm_strike)) < 0.01
+                                : false;
 
                             return (
                                 <tr
@@ -135,8 +173,12 @@ export default function OptionChainTable({ symbol = 'NSE:NIFTY50-INDEX' }: Optio
                 </table>
             </div>
             <div className="p-3 bg-zinc-50 dark:bg-zinc-800/50 border-t border-zinc-200 dark:border-zinc-800 text-[10px] text-zinc-500 flex justify-between">
-                <span>* OI in lots (k=1000)</span>
-                <span>Last Updated: {new Date().toLocaleTimeString()}</span>
+                <span>* OI in contracts (k=1000){chain?.session_date ? ` · Session: ${chain.session_date}` : ''}</span>
+                <span>
+                    {chain?.timestamp
+                        ? `Chain TS: ${new Date(chain.timestamp).toLocaleTimeString()}`
+                        : `Updated: ${new Date().toLocaleTimeString()}`}
+                </span>
             </div>
         </div>
     );

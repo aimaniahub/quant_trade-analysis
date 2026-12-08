@@ -36,18 +36,49 @@ class MarketCache:
         from app.services.redis_client import key as rkey
         return rkey("mkt", key)
 
-    def _l2_get(self, key: str) -> Optional[Any]:
+    def _ist_today(self) -> str:
+        try:
+            from datetime import datetime
+            from app.utils.market_hours import IST
+            return datetime.now(IST).date().isoformat()
+        except Exception:
+            from datetime import datetime
+            return datetime.now().date().isoformat()
+
+    def _is_market_open_now(self) -> bool:
+        try:
+            from app.utils.market_hours import session_is_open
+            return bool(session_is_open())
+        except Exception:
+            return False
+
+    def _l2_get(self, key: str) -> Optional[Tuple[Any, float]]:
         from app.services import redis_client as rc
 
         if not rc.is_available():
             return None
         try:
-            val = rc.get_json(self._redis_key(key))
-            if val is None:
+            raw = rc.get_json(self._redis_key(key))
+            if raw is None:
                 self.l2_misses += 1
                 return None
+            # Unwrap timestamped envelope; reject stale or prior-session data during open market
+            if isinstance(raw, dict) and "_l2_ts" in raw and "data" in raw:
+                now = time.time()
+                cached_at = float(raw.get("_l2_ts") or 0.0)
+                orig_ttl = float(raw.get("_l2_ttl") or 0.0)
+                age = now - cached_at
+                if orig_ttl > 0 and age >= orig_ttl:
+                    self.l2_misses += 1
+                    return None
+                if self._is_market_open_now() and raw.get("_l2_session") != self._ist_today():
+                    self.l2_misses += 1
+                    return None
+                remaining = max(0.5, orig_ttl - age) if orig_ttl > 0 else 3.0
+                self.l2_hits += 1
+                return raw["data"], remaining
             self.l2_hits += 1
-            return val
+            return raw, 3.0
         except Exception as e:
             logger.debug("[market_cache] l2 get: %s", e)
             self.l2_misses += 1
@@ -59,8 +90,14 @@ class MarketCache:
         if not rc.is_available():
             return
         try:
+            envelope = {
+                "_l2_ts": time.time(),
+                "_l2_ttl": float(ttl),
+                "_l2_session": self._ist_today(),
+                "data": value,
+            }
             # Redis TTL in whole seconds (min 1)
-            rc.set_json(self._redis_key(key), value, ttl=max(1, int(ttl)))
+            rc.set_json(self._redis_key(key), envelope, ttl=max(1, int(ttl)))
             self.l2_writes += 1
         except Exception as e:
             logger.debug("[market_cache] l2 set: %s", e)
@@ -103,13 +140,14 @@ class MarketCache:
                 del self._store[key]
 
         # L2 Redis
-        l2 = self._l2_get(key)
-        if l2 is not None:
-            # promote to L1 with remaining short TTL (default 3s if unknown)
+        l2_res = self._l2_get(key)
+        if l2_res is not None:
+            l2_val, remaining = l2_res
+            # Promote to L1 with actual remaining TTL (capped at 15s)
             with self._lock:
-                self._store[key] = (now + 3.0, l2)
+                self._store[key] = (now + min(remaining, 15.0), l2_val)
                 self.hits += 1
-            return l2
+            return l2_val
 
         with self._lock:
             self.misses += 1

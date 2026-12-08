@@ -13,15 +13,17 @@ intelligence_engine = get_intelligence_engine()
 @router.get("/options/chain/{symbol}")
 async def get_option_chain(
     symbol: str,
-    strike_count: int = Query(14, description="Number of strikes above/below ATM")
+    strike_count: int = Query(14, description="Number of strikes above/below ATM"),
+    force_refresh: bool = Query(False, description="Bypass stale store and fetch fresh chain from Fyers"),
 ):
     """Get option chain for a symbol.
     
     Args:
         symbol: The underlying symbol (e.g., NSE:NIFTY50-INDEX, NSE:NIFTYBANK-INDEX)
         strike_count: Number of strikes to include above/below ATM
+        force_refresh: If True, fetch fresh chain from Fyers (subject to rate limiter)
     """
-    result = await asyncio.to_thread(market_service.get_option_chain, symbol, strike_count)
+    result = await asyncio.to_thread(market_service.get_option_chain, symbol, strike_count, force_refresh)
     if result.get("success"):
         from app.services.symbol_store import classify_freshness, age, harvest_age_seconds
         result["freshness"] = classify_freshness(symbol, "chain")

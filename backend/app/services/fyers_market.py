@@ -99,6 +99,59 @@ class FyersMarketService:
                 lim.clear_soft()
         return resp
     
+    def _solve_implied_volatility(
+        self,
+        spot: float,
+        strike: float,
+        time_to_expiry: float,
+        market_price: float,
+        option_type: str,
+        risk_free_rate: float = 0.07,
+    ) -> float:
+        """Solve Black-Scholes IV (as decimal, e.g. 0.25 for 25%) from option LTP."""
+        if not HAS_SCIPY or time_to_expiry <= 0 or spot <= 0 or strike <= 0 or market_price <= 0:
+            return 0.0
+        disc = math.exp(-risk_free_rate * time_to_expiry)
+        intrinsic = max(0.0, spot - strike * disc) if option_type == "CE" else max(0.0, strike * disc - spot)
+        if market_price <= intrinsic + 0.05:
+            return 0.0
+
+        sqrt_t = math.sqrt(time_to_expiry)
+
+        def _bs_price_vega(sigma: float):
+            d1 = (math.log(spot / strike) + (risk_free_rate + 0.5 * sigma * sigma) * time_to_expiry) / (sigma * sqrt_t)
+            d2 = d1 - sigma * sqrt_t
+            if option_type == "CE":
+                price = spot * norm.cdf(d1) - strike * disc * norm.cdf(d2)
+            else:
+                price = strike * disc * norm.cdf(-d2) - spot * norm.cdf(-d1)
+            vega = spot * norm.pdf(d1) * sqrt_t
+            return price, vega
+
+        # Newton-Raphson with safe bounds
+        sigma = 0.30
+        for _ in range(12):
+            price, vega = _bs_price_vega(sigma)
+            diff = price - market_price
+            if abs(diff) < 1e-3:
+                return round(sigma, 4)
+            if vega < 1e-6:
+                break
+            sigma = max(0.03, min(3.0, sigma - diff / vega))
+
+        # Bisection fallback
+        lo, hi = 0.03, 3.0
+        for _ in range(20):
+            mid = 0.5 * (lo + hi)
+            p_mid, _ = _bs_price_vega(mid)
+            if abs(p_mid - market_price) < 1e-2:
+                return round(mid, 4)
+            if p_mid > market_price:
+                hi = mid
+            else:
+                lo = mid
+        return round(0.5 * (lo + hi), 4)
+
     def _calculate_greeks(
         self,
         spot: float,
@@ -441,7 +494,7 @@ class FyersMarketService:
 
         want = int(strike_count or store.canonical_strike_count(symbol))
         stored = store.get_chain(symbol, want)
-        if stored:
+        if stored and not force_refresh:
             width = store.chain_width(stored.get("chain") or [], stored.get("atm_strike"))
             fresh = store.is_fresh(symbol, "chain", store.oc_ttl())
             if width >= want and fresh:
@@ -451,7 +504,7 @@ class FyersMarketService:
                 store.note_reader_hit("chain.stale", symbol)
                 return stored
 
-        if not store.is_harvest_writer():
+        if not store.is_harvest_writer() and not force_refresh:
             store.note_reader_miss("chain", symbol, extra=f"want={want}")
             if not _reader_escape_allowed():
                 return _store_miss("chain", chain=[], symbol=symbol)
@@ -531,11 +584,30 @@ class FyersMarketService:
                             "put_iv": 0
                         }
                     
-                    iv_decimal = (opt.get("iv", 0) or 15) / 100  # Convert to decimal, default 15%
-                    
+                    raw_iv = opt.get("iv") or 0
+                    try:
+                        raw_iv_f = float(raw_iv)
+                    except (TypeError, ValueError):
+                        raw_iv_f = 0.0
+                    ltp_f = float(opt.get("ltp") or 0.0)
+                    spot_for_iv = float(spot_price or ltp_f or 0.0)
+                    if raw_iv_f > 0:
+                        iv_decimal = raw_iv_f / 100.0
+                        iv_pct_val = round(raw_iv_f, 2)
+                    else:
+                        solved = self._solve_implied_volatility(
+                            spot=spot_for_iv,
+                            strike=float(strike),
+                            time_to_expiry=time_to_expiry,
+                            market_price=ltp_f,
+                            option_type=opt_type,
+                        )
+                        iv_decimal = solved if solved > 0 else 0.18
+                        iv_pct_val = round(solved * 100.0, 2) if solved > 0 else None
+
                     # Calculate Greeks
                     greeks = self._calculate_greeks(
-                        spot=spot_price or opt.get("ltp", 0),
+                        spot=spot_for_iv,
                         strike=strike,
                         time_to_expiry=time_to_expiry,
                         iv=iv_decimal,
@@ -557,7 +629,7 @@ class FyersMarketService:
                         "oi_change": opt.get("oich", 0),
                         "oi_change_pct": opt.get("oichp", 0),
                         "volume": volume,
-                        "iv": opt.get("iv"),
+                        "iv": iv_pct_val,
                         "bid": opt.get("bid"),
                         "ask": opt.get("ask"),
                         "chg": opt.get("ltpch", 0),

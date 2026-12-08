@@ -260,8 +260,11 @@ def put(symbol: str, patch: Dict[str, Any]) -> Dict[str, Any]:
     merged["symbol"] = symbol
     merged["name"] = merged.get("name") or _name_of(symbol)
     merged["kind"] = merged.get("kind") or _kind_of(symbol)
-    merged["harvest_ts"] = now
-    merged["harvest_iso"] = _iso(now)
+    # Only bump top-level harvest_ts when full/chain/history is written, or if unset;
+    # prevents a spot-only tick from making a 2-day-old chain look fresh.
+    if not existing.get("harvest_ts") or "chain" in patch or "history" in patch or "harvest_ts" in patch:
+        merged["harvest_ts"] = now
+        merged["harvest_iso"] = _iso(now)
     merged["source"] = patch.get("source") or existing.get("source") or "radar_harvest"
 
     rc = _rc()
@@ -313,6 +316,7 @@ def put_chain(symbol: str, oc: Dict[str, Any]) -> None:
         "total_put_oi": oc.get("total_put_oi"),
         "rows": rows,
         "ts": _now(),
+        "session_date": _ist_today(),
     }
     patch: Dict[str, Any] = {"chain": body}
     spot_px = oc.get("spot_price")
@@ -399,6 +403,21 @@ def is_fresh(symbol: str, field: str, max_age: Optional[float] = None) -> bool:
     a = age(symbol, field)
     if a is None:
         return False
+    # During an open market session, never treat prior-day chain/spot as fresh
+    if field in ("chain", "spot"):
+        try:
+            from app.utils.market_hours import session_is_open
+            if session_is_open():
+                snap = get(symbol) or {}
+                sub = snap.get(field) or {}
+                sess = sub.get("session_date")
+                if sess and sess != _ist_today():
+                    return False
+                ts = _field_ts(snap, field)
+                if ts and datetime.fromtimestamp(ts, tz=IST).date().isoformat() != _ist_today():
+                    return False
+        except Exception:
+            pass
     limit = max_age
     if limit is None:
         if field == "chain":
@@ -563,6 +582,10 @@ def get_chain(symbol: str, strike_count: Optional[int] = None) -> Optional[Dict[
         sliced = rows
     else:
         sliced = slice_chain_rows(rows, ch.get("atm_strike"), want)
+    chain_ts = ch.get("ts") or snap.get("harvest_ts") or 0.0
+    sess_date = ch.get("session_date") or (
+        datetime.fromtimestamp(float(chain_ts), tz=IST).date().isoformat() if chain_ts else None
+    )
     return {
         "success": True,
         "symbol": symbol,
@@ -574,10 +597,13 @@ def get_chain(symbol: str, strike_count: Optional[int] = None) -> Optional[Dict[
         "expiries": ch.get("expiries") or [],
         "india_vix": ch.get("india_vix"),
         "chain": sliced,
-        "timestamp": _iso(ch.get("ts") or snap.get("harvest_ts")),
+        "timestamp": _iso(chain_ts),
+        "session_date": sess_date,
+        "is_current_session": sess_date == _ist_today() if sess_date else False,
         "_cache": "store",
         "_store": True,
         "_harvest_ts": snap.get("harvest_ts"),
+        "_chain_ts": chain_ts,
     }
 
 

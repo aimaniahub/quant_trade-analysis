@@ -199,27 +199,66 @@ def _openrouter_chat(messages: List[Dict[str, Any]], use_tools: bool) -> Dict[st
         return r.json()
 
 
+_BULL_WORDS = ("surge", "order", "win", "contract", "profit", "growth", "upgrade", "buyback", "expansion", "long", "rally", "approval", "high")
+_BEAR_WORDS = ("loss", "fall", "drop", "slip", "downgrade", "penalty", "lawsuit", "decline", "pressure", "weak", "cut", "probe")
+
+
+def _deterministic_rank(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Fallback F&O news ranker when OpenRouter is unconfigured or unreachable."""
+    names = fno_short_names()
+    scored: List[Tuple[int, str, Dict[str, Any], str]] = []
+    for short in names:
+        sym = resolve_name(short)
+        if not sym or is_index(sym):
+            continue
+        hits: List[Dict[str, Any]] = []
+        for art in articles:
+            blob = f"{art.get('title') or ''} {art.get('body') or ''}"
+            if count_mentions(blob, sym) > 0:
+                hits.append(art)
+        if not hits:
+            continue
+        first = hits[0]
+        text = f"{first.get('title') or ''} {first.get('body') or ''}".lower()
+        b_cnt = sum(1 for w in _BULL_WORDS if w in text)
+        r_cnt = sum(1 for w in _BEAR_WORDS if w in text)
+        intent = "BULLISH" if b_cnt > r_cnt else ("BEARISH" if r_cnt > b_cnt else "VOL")
+        scored.append((len(hits) * 10 + max(b_cnt, r_cnt), short, first, intent))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picks = []
+    for idx, (_, short, art, intent) in enumerate(scored[:5], start=1):
+        picks.append({
+            "rank": idx,
+            "name": short,
+            "news": _clip_news(str(art.get("title") or "")),
+            "intent": intent,
+            "event_type": "OTHER",
+            "article_ids": [str(art.get("id") or "")],
+        })
+    return {"index_bias": "MIXED", "index_why": "Deterministic Whalesbook F&O scan", "picks": picks}
+
+
 def rank_articles(articles: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], str]:
+    settings = get_settings()
+    if not (settings.openrouter_api_key or "").strip():
+        return _deterministic_rank(articles), "deterministic-whalesbook"
+
     user = build_user_payload(articles)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user},
     ]
-    last_err: Optional[Exception] = None
     raw: Dict[str, Any] = {}
     for use_tools in (True, False):
         try:
             raw = _openrouter_chat(messages, use_tools=use_tools)
             parsed = parse_model_payload(raw)
             if parsed.get("picks") is not None:
-                return parsed, str(raw.get("model") or get_settings().openrouter_model)
+                return parsed, str(raw.get("model") or settings.openrouter_model)
         except Exception as exc:
-            last_err = exc
             logger.info("openrouter tools=%s failed: %s", use_tools, exc)
             continue
-    if last_err:
-        raise last_err
-    return {"picks": []}, str(raw.get("model") or "")
+    return _deterministic_rank(articles), "deterministic-fallback"
 
 
 def validate_picks(
