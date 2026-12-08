@@ -626,7 +626,6 @@ export default function OptionFlowRadar() {
                 const snap: any = await api.radar.getScanJob(jid);
                 if (runId !== scanRun.current) return;
                 fails = 0;
-                commit(snap);
                 const comp = snap.completed != null ? snap.completed : (snap.scanned || 0);
                 const tot = snap.total || 187;
                 // Prefer backend elapsed_sec (real engine time), fallback to client wall-clock
@@ -660,6 +659,7 @@ export default function OptionFlowRadar() {
                     snap?.scan_running === false;
                 if (done) {
                     stopPoll();
+                    commit(snap);
                     setScanLoading(false);
                     setTimeout(() => setActiveScanJob(null), 2500);
                     if (typeof window !== 'undefined') {
@@ -694,7 +694,18 @@ export default function OptionFlowRadar() {
         try {
             const last: any = await api.radar.getLastScan();
             if (last && (last.has_data !== false || (last.tradeable && last.tradeable.length > 0) || (last.flagged && last.flagged.length > 0))) {
-                commit(last);
+                // While a scan is actively running, keep the existing completed board frozen
+                // until the new scan finishes (avoid mixing old & partial rows).
+                if (last.scan_running) {
+                    setBoard((prev: any) => {
+                        if (prev && (prev.tradeable?.length || prev.flagged?.length || prev.watch?.length)) {
+                            return { ...prev, scan_running: true, active_job_id: last.active_job_id };
+                        }
+                        return prev || last;
+                    });
+                } else {
+                    commit(last);
+                }
                 setScanError(null);
                 if (!last.scan_running && !last.active_job_id && !pollRef.current) {
                     setScanLoading(false);
@@ -894,7 +905,6 @@ export default function OptionFlowRadar() {
                     const snap: any = await api.radar.getScanJob(jid);
                     if (runId !== scanRun.current) return;
                     consecutiveFailures = 0;
-                    commit(snap);
 
                     const comp = snap.completed != null ? snap.completed : (snap.scanned || 0);
                     const tot = snap.total || 187;
@@ -930,6 +940,7 @@ export default function OptionFlowRadar() {
                         snap.scan_running === false;
                     if (done) {
                         stopPoll();
+                        commit(snap);
                         setScanLoading(false);
                         setTimeout(() => setActiveScanJob(null), 2500);
                         if (typeof window !== 'undefined') {

@@ -1702,13 +1702,14 @@ class OptionFlowRadarService:
         self._hydrate_last_scan_from_redis()
         prev = self._last_scan or {}
         seeded: List[Dict[str, Any]] = []
-        seen_seed = set()
-        for row in (prev.get("flagged") or []) + (prev.get("watch") or []) + (prev.get("alert_box") or []):
-            sym = (row or {}).get("symbol")
-            if not sym or sym in seen_seed:
-                continue
-            seen_seed.add(sym)
-            seeded.append(row)
+        if resume:
+            seen_seed = set()
+            for row in (prev.get("flagged") or []) + (prev.get("watch") or []) + (prev.get("alert_box") or []):
+                sym = (row or {}).get("symbol")
+                if not sym or sym in seen_seed:
+                    continue
+                seen_seed.add(sym)
+                seeded.append(row)
         self._live_all_hits = seeded
         prev_states: Dict[str, Dict[str, Any]] = {}
         for row in (prev.get("symbol_states") or []):
@@ -1749,18 +1750,33 @@ class OptionFlowRadarService:
             "attempted": len(excluded),
             "cooldown_remaining": round(limiter.cooldown_remaining, 1),
         })
-        self._publish_live_board(total=total, pass_id=pass_id, phase="chains")
-        store.set_harvest_meta({"phase": "chains"})
-        # Launch quotes pass in a background thread so chains begin immediately.
-        # Chain workers fall back to spot from chain_resp.spot_price if store hasn't arrived yet.
-        _quotes_thread = threading.Thread(
-            target=lambda: (
-                self._harvest_quotes_pass(watch)
-            ),
-            name="radar-quotes",
-            daemon=True,
-        )
-        _quotes_thread.start()
+        # Stage 1: Fast batched quotes pass (4 calls for ~187 stocks, ~3s)
+        # Gives live LTP, % change, and volume so we can prioritize active movers.
+        try:
+            self._harvest_quotes_pass(watch)
+        except Exception as exc:
+            logger.debug("quotes pre-pass skip: %s", exc)
+
+        # Stage 2: Smart active-universe funnel for full scans (keeps scan ~60-85s under 45 RPM)
+        if not symbols and not resume and len(watch) > 65:
+            try:
+                spots = store.get_spots(watch)
+                must_keep = set(INDICES_WATCHLIST) | set(self._hot_symbols or []) | set(TOP_FNO_STOCKS[:20])
+                ranked = sorted(
+                    watch,
+                    key=lambda s: (
+                        1 if s in must_keep else 0,
+                        abs(float((spots.get(s) or {}).get("chp") or 0.0)),
+                        float((spots.get(s) or {}).get("volume") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                watch = ranked[:65]
+                total = len(watch) + len(excluded)
+            except Exception as exc:
+                logger.debug("smart funnel fallback to full watch: %s", exc)
+
+        store.set_harvest_meta({"phase": "chains", "total": total})
 
         def _progress(sym: str, flagged_row=None, err=None, *, status: str = "ok", ms: int = 0):
             if progress_callback:
@@ -1913,13 +1929,14 @@ class OptionFlowRadarService:
             retries = 0
             try:
                 hit, err = _scan_one(sym, chain_only=True, force_chain=False)
-                while err and retries < 2 and not self._is_hard_fail(err):
+                while err and retries < 1 and not self._is_hard_fail(err):
                     if self._cancel_requested:
                         break
-                    if "rate_limit" in str(err).lower() or "429" in str(err).lower():
+                    low_err = str(err).lower()
+                    if "rate_limit" in low_err or "429" in low_err or "no_chain" in low_err:
                         break
                     retries += 1
-                    time.sleep(0.5 * retries)
+                    time.sleep(0.4)
                     hit, err = _scan_one(sym, chain_only=True, force_chain=True)
                 if err and "invalid symbol" in str(err).lower():
                     mark_invalid_symbol(sym)
